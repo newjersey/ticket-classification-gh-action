@@ -1,0 +1,94 @@
+name: RTC On-Open — Classify Issue on Open
+
+# Triggered by a repository_dispatch event sent from your issues repo whenever a new
+# issue is opened. The trigger workflow (in your issues repo) sends the issue number
+# as client_payload so this workflow classifies exactly that ticket and nothing else.
+#
+# Required repository variables (Settings → Variables → Actions):
+#   ORG            — your GitHub org or username
+#   ISSUES_REPO    — the repo where issues are filed (where the trigger workflow lives)
+#
+# Required repository secrets (Settings → Secrets → Actions):
+#   RTC_APP_ID          — GitHub App ID
+#   RTC_APP_PRIVATE_KEY — GitHub App private key (PEM format)
+#
+# Why a GitHub App and not a PAT or GITHUB_TOKEN?
+#   GITHUB_TOKEN is scoped to the repo the workflow runs in — it cannot write labels
+#   or project fields on a different repo (your issues repo). A PAT would work but is
+#   tied to a specific user account and has a fixed expiry. A GitHub App issues
+#   short-lived tokens (1 hour) scoped to exactly the repos it needs, with no user
+#   dependency. Install the App on both this repo and your issues repo with:
+#   issues: write, contents: write, metadata: read, organization_projects: write
+
+on:
+  repository_dispatch:
+    types: [issue_opened]
+
+jobs:
+  classify:
+    runs-on: ubuntu-latest
+
+    steps:
+      # Generates a short-lived token scoped to ISSUES_REPO so the pipeline can
+      # apply labels and update project fields there. The token expires after 1 hour.
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.RTC_APP_ID }}
+          private-key: ${{ secrets.RTC_APP_PRIVATE_KEY }}
+          owner: ${{ vars.ORG }}
+          repositories: ${{ vars.ISSUES_REPO }}
+
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      # The Sentence Transformer weights (~550MB) are cached by requirements.txt hash.
+      # The cache is restored before the model download step, so the download only
+      # runs on the first execution or when dependencies change.
+      - name: Restore HuggingFace model cache
+        id: hf-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface/hub
+          key: hf-${{ hashFiles('requirements.txt') }}
+
+      # Only downloads the model weights if the cache missed above.
+      # If you switch to a different Sentence Transformer, update the model name here
+      # and in api/model.py (ST_MODEL_NAME).
+      - name: Download HuggingFace model
+        if: steps.hf-cache.outputs.cache-hit != 'true'
+        run: python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('nomic-ai/nomic-embed-text-v1.5', trust_remote_code=True)"
+
+      # Classifies the ticket, applies the Routine/Non-Routine label, adds it to the
+      # project board, and sets Status to Pending. Already-classified tickets are
+      # skipped so the pipeline is safe to re-run (idempotent).
+      # HF_HUB_OFFLINE=1 prevents the model from trying to phone home at inference time.
+      - name: Classify ticket
+        run: python pipeline/on_open_pipeline.py ${{ github.event.client_payload.issue_number }}
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          HF_HUB_OFFLINE: "1"
+
+  rerun-on-failure:
+    needs: classify
+    # Automatically rerun the classify job on failure up to 2 additional attempts (3 total).
+    # Handles transient GitHub API errors (e.g. 503) that cause the label or board step to fail.
+    # on_open_pipeline.py checks both label and board state independently so reruns correctly
+    # resume from whichever step failed rather than skipping the whole pipeline.
+    if: failure() && fromJSON(github.run_attempt) < 3
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run rerun.yml -F run_id=${{ github.run_id }}

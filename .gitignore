@@ -1,0 +1,14 @@
+.DS_Store
+**/__pycache__/
+retraining/tickets/
+retraining/feedback_store.json
+retraining/training_data.csv
+retraining/testing_data.csv
+retraining/testing/model/knn_model.pkl
+retraining/testing/model/train_embeddings.npy
+
+# Safety net — in case retraining scripts are accidentally run from repo root
+tickets/
+feedback_store.json
+training_data.csv
+testing_data.csv
