@@ -1,0 +1,146 @@
+name: RTC Retraining Pipeline
+
+# Runs every Monday at 9am UTC. Can also be triggered manually from the Actions tab.
+# Collects all tickets whose Status is "Reviewed" on the project board, fetches their
+# content from GitHub, rebuilds the training dataset, retrains the KNN model, and
+# commits the updated model file back to this repo.
+#
+# The pipeline is skipped entirely if no Reviewed tickets are found (nothing to learn from).
+#
+# Required repository variables (Settings → Variables → Actions):
+#   ORG              — your GitHub org or username
+#   ISSUES_REPO      — the repo where issues are filed
+#   CLASSIFIER_REPO  — this repo's name (needed to push the updated model back)
+#
+# Required repository secrets (Settings → Secrets → Actions):
+#   RTC_APP_ID          — GitHub App ID
+#   RTC_APP_PRIVATE_KEY — GitHub App private key (PEM format)
+#
+# Why a GitHub App and not a PAT or GITHUB_TOKEN?
+#   This workflow needs to read issues and project fields on ISSUES_REPO and push a
+#   commit back to CLASSIFIER_REPO (this repo). GITHUB_TOKEN is scoped to a single
+#   repo and cannot do both. A PAT tied to a user account has a fixed expiry and
+#   breaks if that user leaves. A GitHub App issues short-lived tokens (1 hour) with
+#   exactly the permissions needed and no user dependency. Install the App on both
+#   repos with: issues: write, contents: write, metadata: read, organization_projects: write
+
+on:
+  schedule:
+    - cron: '0 9 * * 1'  # every Monday at 9am UTC
+  workflow_dispatch:       # allow manual runs from the Actions tab
+
+jobs:
+  retrain:
+    runs-on: ubuntu-latest
+
+    steps:
+      # Generates a short-lived token scoped to both ISSUES_REPO (to read tickets and
+      # project fields) and CLASSIFIER_REPO (to push the retrained model back).
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.RTC_APP_ID }}
+          private-key: ${{ secrets.RTC_APP_PRIVATE_KEY }}
+          owner: ${{ vars.ORG }}
+          repositories: ${{ vars.ISSUES_REPO }}, ${{ vars.CLASSIFIER_REPO }}
+
+      # Checks out with the App token so the later "Commit updated model" step can push.
+      # Using the default GITHUB_TOKEN here would cause the push to fail because
+      # GITHUB_TOKEN doesn't have write access beyond this workflow run's scope.
+      - name: Checkout repo
+        uses: actions/checkout@v4
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      # The Sentence Transformer weights (~550MB) are cached by requirements.txt hash.
+      # Retraining encodes every ticket in the training set, so the model must be
+      # available locally — HF_HUB_OFFLINE=1 is set on the train step to prevent
+      # any network calls at encoding time.
+      - name: Restore HuggingFace model cache
+        id: hf-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface/hub
+          key: hf-${{ hashFiles('requirements.txt') }}
+
+      # Only downloads the model weights if the cache missed above.
+      # If you switch to a different Sentence Transformer, update the model name here
+      # and in api/model.py (ST_MODEL_NAME).
+      - name: Download HuggingFace model
+        if: steps.hf-cache.outputs.cache-hit != 'true'
+        run: python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('nomic-ai/nomic-embed-text-v1.5', trust_remote_code=True)"
+
+      # Scans the project board for tickets with Status = Reviewed and writes their
+      # issue numbers to feedback_store.json. "Reviewed" means a team member has
+      # resolved the ticket — the Routine/Non-Routine label on the issue is the ground truth.
+      - name: Collect feedback
+        working-directory: retraining
+        run: python collect_feedback.py
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+
+      # Reads feedback_store.json and counts how many tickets are available.
+      # All subsequent steps are skipped if the count is 0 — no point retraining
+      # on an empty dataset.
+      - name: Check feedback count
+        id: check
+        working-directory: retraining
+        run: |
+          count=$(python -c "import json; data=json.load(open('feedback_store.json')); print(len(data.get('updated', [])))")
+          echo "count=$count" >> $GITHUB_OUTPUT
+          echo "Updated tickets: $count"
+
+      # Fetches the full content of each Reviewed ticket from GitHub and saves each
+      # one as tickets/ticket_<n>.json. Ground-truth label is derived from the
+      # Routine/Non-Routine label already on the issue — no separate annotation needed.
+      - name: Fetch tickets
+        if: steps.check.outputs.count != '0'
+        working-directory: retraining
+        run: python fetch_tickets.py
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+
+      # Converts the ticket JSONs into training_data.csv (text + label columns).
+      # All available tickets go into training — no held-out split for production retraining.
+      # Use build_dataset_test.py locally if you want to evaluate before deploying.
+      - name: Build dataset
+        if: steps.check.outputs.count != '0'
+        working-directory: retraining
+        run: python build_dataset.py
+
+      # Encodes all tickets with the Sentence Transformer, fits the KNN classifier,
+      # and saves the model to testing/model/knn_model.pkl.
+      # HF_HUB_OFFLINE=1 ensures the model is loaded from the local cache restored above.
+      - name: Train model
+        if: steps.check.outputs.count != '0'
+        working-directory: retraining
+        run: python train.py
+        env:
+          HF_HUB_OFFLINE: "1"
+
+      # Commits the updated knn_model.pkl back to this repo so the on-open workflow
+      # always uses the latest model without any manual deployment step.
+      # The remote URL is rewritten to use the App token — HTTPS with a token is the
+      # only auth method available in GitHub Actions runners.
+      # If the model didn't actually change (identical training data), the diff check
+      # exits cleanly with no commit.
+      - name: Commit updated model
+        if: steps.check.outputs.count != '0'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git remote set-url origin https://x-access-token:${{ steps.app-token.outputs.token }}@github.com/${{ vars.ORG }}/${{ vars.CLASSIFIER_REPO }}.git
+          git add retraining/testing/model/knn_model.pkl
+          git diff --cached --quiet && echo "No model changes to commit" && exit 0
+          git commit -m "chore: retrain RTC KNN model on latest feedback"
+          git push
