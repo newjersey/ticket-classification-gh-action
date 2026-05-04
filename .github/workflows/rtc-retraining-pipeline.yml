@@ -25,9 +25,11 @@ name: RTC Retraining Pipeline
 #   repos with: issues: write, contents: write, metadata: read, organization_projects: write
 
 on:
-  schedule:
-    - cron: '0 9 * * 1'  # every Monday at 9am UTC
-  workflow_dispatch:       # allow manual runs from the Actions tab
+  # Scheduled run removed — no issues repo is wired up yet, so there's nothing to retrain on.
+  # Re-add the schedule once the trigger workflow in the issues repo is configured:
+  #   schedule:
+  #     - cron: '0 9 * * 1'  # every Monday at 9am UTC
+  workflow_dispatch:
 
 jobs:
   retrain:
